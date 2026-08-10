@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+</head>
+<body>
+<script>
+/* 极简 Streamlit 自定义组件桥：读写浏览器 localStorage（无第三方依赖）
+   通信协议与官方 streamlit-component-lib 一致：
+   - iframe -> 父窗口: {isStreamlitMessage, type, ...}
+   - 父窗口 -> iframe: {isStreamlitMessage, type: "streamlit:render", args}
+*/
+(function () {
+  function send(type, data) {
+    var msg = { isStreamlitMessage: true, type: type };
+    for (var k in data) msg[k] = data[k];
+    window.parent.postMessage(msg, "*");
+  }
+
+  // 通知 Streamlit 组件已就绪（之后才会收到渲染事件）
+  send("streamlit:componentReady", { apiVersion: 1 });
+
+  window.addEventListener("message", function (event) {
+    var d = event.data;
+    if (!d || !d.isStreamlitMessage || d.type !== "streamlit:render") return;
+    var args = d.args || {};
+    try {
+      if (args.action === "read") {
+        var v = localStorage.getItem(args.key);
+        send("streamlit:setComponentValue", { value: v === null ? "__none__" : v, dataType: "json" });
+      } else if (args.action === "write") {
+        localStorage.setItem(args.key, args.value);
+        send("streamlit:setComponentValue", { value: "ok", dataType: "json" });
+      } else if (args.action === "clear") {
+        localStorage.removeItem(args.key);
+        send("streamlit:setComponentValue", { value: "ok", dataType: "json" });
+      }
+    } catch (e) {
+      send("streamlit:setComponentValue", { value: "__unavailable__", dataType: "json" });
+    }
+  });
+})();
+</script>
+</body>
+</html>

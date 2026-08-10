@@ -1,0 +1,8 @@
+streamlit
+pymupdf
+langchain
+langchain-openai
+langchain-anthropic
+pydantic-settings
+sqlalchemy
+pytest

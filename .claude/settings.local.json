@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python -m py_compile app.py chains.py config.py database.py models.py schemas.py)",
+      "Bash(python -m pytest -q)"
+    ]
+  }
+}
