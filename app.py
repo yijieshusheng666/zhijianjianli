@@ -4,32 +4,6 @@
 面试可讲：UI / 业务逻辑完全分离，Streamlit + CSS 可实现产品级界面
 """
 
-
-def _build_contact_line_pdf(b):
-    """拼接联系方式行（PDF 友好，避免 emoji 编码问题）"""
-    parts = []
-    if b.get("birthday"):
-        parts.append(f"生日: {b['birthday']}")
-    if b.get("phone"):
-        parts.append(f"电话: {b['phone']}")
-    if b.get("email"):
-        parts.append(f"邮箱: {b['email']}")
-    if b.get("address"):
-        parts.append(f"地址: {b['address']}")
-    return "&nbsp;&nbsp;|&nbsp;&nbsp;".join(parts) if parts else ""
-
-
-def _format_desc_pdf(text):
-    """描述文本转 Paragraph 安全格式（保留换行）"""
-    if not text:
-        return ""
-    # Paragraph 不识别 \n，需要转成 <br/>
-    lines = [ln.strip() for ln in str(text).split("\n") if ln.strip()]
-    # 将单行 • 开头等保留
-    escaped = [ln.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") for ln in lines]
-    return "<br/>".join(escaped)
-
-
 import logging
 import re
 import json
@@ -38,12 +12,20 @@ from datetime import datetime
 
 import streamlit as st
 import streamlit.components.v1 as components
-import fitz  # PyMuPDF for PDF parsing
 
 from config import settings
 from database import init_db, SessionLocal
 from models import ResumeAnalysis
 from chains import analyze_resume, optimize_resume
+import rag
+from web.styles import inject_css
+from utils.helpers import (
+    parse_uploaded_file, format_size, extract_title, extract_tags,
+    score_badge_info,
+)
+from utils.pdf_export import (
+    _new_pdf_doc, _make_pdf_styles, _append_pdf_header, _format_desc_pdf,
+)
 
 # ---------------------------------------------------------------------------
 # 结构化日志
@@ -72,839 +54,12 @@ st.set_page_config(
 # ---------------------------------------------------------------------------
 # 自定义 CSS
 # ---------------------------------------------------------------------------
-CUSTOM_CSS = """
-<style>
-/* ===== 全局背景 ===== */
-.stApp {
-    background: linear-gradient(135deg, #F8F4ED 0%, #EFE9DD 100%);
-    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
-}
-#MainMenu, footer {visibility: hidden;}
-
-/* 保留 header 可见 —— Streamlit 的侧边栏展开按钮在这里 */
-header[data-testid="stHeader"] {
-    background: transparent;
-}
-header[data-testid="stHeader"]::before {
-    display: none;  /* 隐藏顶部装饰条 */
-}
-/* 让侧边栏展开按钮更明显 */
-button[kind="header"] {
-    color: #5C6B5D !important;
-}
-button[kind="header"]:hover {
-    color: #5C8A66 !important;
-    background: rgba(124,169,130,0.10) !important;
-}
-
-/* ===== 侧边栏 —— 始终固定不滚动 ===== */
-[data-testid="stSidebar"] {
-    background: #FFFFFF;
-    border-right: 1px solid #EDE5D8;
-    box-shadow: 2px 0 12px rgba(0,0,0,0.02);
-    position: relative;
-    height: 100vh;
-    overflow: hidden;
-}
-[data-testid="stSidebar"] > div:first-child {
-    padding-top: 1.5rem;
-    height: 100vh;
-    display: flex;
-    flex-direction: column;
-    overflow-y: auto;
-    overflow-x: hidden;
-}
-/* 隐藏滚动条但保留滚动能力 */
-[data-testid="stSidebar"] > div:first-child::-webkit-scrollbar { width: 4px; }
-[data-testid="stSidebar"] > div:first-child::-webkit-scrollbar-thumb {
-    background: rgba(139,154,140,0.25); border-radius: 4px;
-}
-
-/* ===== Logo 品牌区 ===== */
-.sidebar-brand {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    padding: 0 1.5rem 1.5rem;
-}
-.logo-icon {
-    width: 40px; height: 40px;
-    background: linear-gradient(135deg, #7CA982 0%, #8FAE8B 100%);
-    border-radius: 10px;
-    display: flex; align-items: center; justify-content: center;
-    font-size: 20px; color: white;
-    box-shadow: 0 2px 8px rgba(124,169,130,0.3);
-}
-.brand-title { font-size: 1.15rem; font-weight: 700; color: #2C3E2D; }
-.brand-subtitle { font-size: 0.72rem; color: #8B9A8C; margin-top: 2px; }
-
-/* ===== 核心能力 ===== */
-.features-section {
-    margin: 2rem 1.5rem 0; padding-top: 1.5rem;
-    border-top: 1px solid #EDE5D8;
-}
-.features-title {
-    font-size: 0.78rem; color: #8B9A8C;
-    font-weight: 500; margin-bottom: 0.8rem;
-    letter-spacing: 0.5px;
-}
-.feature-item {
-    padding: 7px 0; font-size: 0.85rem; color: #5C6B5D;
-    display: flex; align-items: center; gap: 10px;
-}
-.feature-icon {
-    width: 22px; height: 22px; border-radius: 6px;
-    display: flex; align-items: center; justify-content: center;
-    font-size: 12px; flex-shrink: 0;
-}
-.f-green { background: rgba(124,169,130,0.12); color: #5C8A66; }
-.f-orange { background: rgba(212,165,116,0.15); color: #B07A3D; }
-.f-blue { background: rgba(168,184,208,0.18); color: #6B85A8; }
-.f-purple { background: rgba(180,160,200,0.18); color: #7B6B95; }
-.f-gray { background: rgba(139,154,140,0.15); color: #5C6B5D; }
-
-
-
-/* ===== 主内容区 ===== */
-.main .block-container {
-    max-width: 1200px;
-    padding: 2.5rem 4rem 6rem;
-}
-.ai-tag {
-    display: inline-flex; align-items: center; gap: 6px;
-    padding: 6px 14px; background: rgba(124,169,130,0.12);
-    color: #5C8A66; border-radius: 20px;
-    font-size: 0.8rem; font-weight: 500; margin-bottom: 1rem;
-}
-.main-title {
-    font-size: 3.2rem; font-weight: 700;
-    color: #2C3E2D; margin: 0 0 0.6rem 0; line-height: 1.1;
-    background: linear-gradient(135deg, #2C3E2D 0%, #5C8A66 100%);
-    -webkit-background-clip: text;
-    -webkit-text-fill-color: transparent;
-    background-clip: text;
-}
-.main-subtitle {
-    font-size: 1rem; color: #5C6B5D; margin: 0 0 2.5rem 0;
-}
-
-/* ===== 上传卡片 ===== */
-.upload-card {
-    background: #FFFFFF; border: 1px solid #EDE5D8;
-    border-radius: 18px; padding: 1.5rem 1.6rem;
-    margin-bottom: 0.6rem;
-    box-shadow: 0 2px 12px rgba(0,0,0,0.04);
-    transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
-    position: relative; overflow: hidden;
-}
-.upload-card::before {
-    content: ''; position: absolute;
-    top: 0; left: 0; right: 0; height: 3px;
-    background: linear-gradient(90deg, #7CA982 0%, #A8C09F 100%);
-}
-.upload-card.upload-card-blue::before {
-    background: linear-gradient(90deg, #A8B8D0 0%, #B8C5DC 100%);
-}
-.upload-card:hover {
-    box-shadow: 0 8px 24px rgba(0,0,0,0.08);
-    transform: translateY(-2px);
-}
-.upload-header {
-    display: flex; align-items: center; gap: 14px;
-    margin-bottom: 0;
-}
-.upload-icon {
-    width: 52px; height: 52px; border-radius: 14px;
-    display: flex; align-items: center; justify-content: center;
-    font-size: 1.6rem; flex-shrink: 0;
-    transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1);
-    box-shadow: 0 2px 8px rgba(0,0,0,0.04);
-}
-.upload-card:hover .upload-icon {
-    transform: scale(1.06) rotate(-5deg);
-}
-.upload-icon.green {
-    background: linear-gradient(135deg, #E8F0E5 0%, #D4E4D1 100%);
-    border: 1px solid #B8D2B5;
-}
-.upload-icon.blue {
-    background: linear-gradient(135deg, #E8EDF5 0%, #D4DDE9 100%);
-    border: 1px solid #B8C5DC;
-}
-.upload-meta { flex: 1; min-width: 0; }
-.upload-title {
-    font-size: 1.05rem; font-weight: 600; color: #2C3E2D;
-    margin-bottom: 3px; letter-spacing: -0.2px;
-}
-.upload-subtitle {
-    font-size: 0.78rem; color: #8B9A8C;
-    display: flex; align-items: center; gap: 4px;
-}
-/* 删除按钮样式 */
-button[kind="secondary"][data-testid="stBaseButton-secondary"][aria-label="删除已上传的简历文件"],
-button[kind="secondary"][data-testid="stBaseButton-secondary"][aria-label="删除已上传的岗位描述文件"] {
-    width: 28px !important;
-    min-width: 28px !important;
-    height: 28px !important;
-    padding: 0 !important;
-    border-radius: 50% !important;
-    background: rgba(200, 80, 80, 0.12) !important;
-    color: #B85050 !important;
-    border: 1px solid rgba(200, 80, 80, 0.25) !important;
-    font-size: 1rem !important;
-    line-height: 1 !important;
-    font-weight: 600 !important;
-    display: flex !important;
-    align-items: center !important;
-    justify-content: center !important;
-}
-button[kind="secondary"][data-testid="stBaseButton-secondary"][aria-label="删除已上传的简历文件"]:hover,
-button[kind="secondary"][data-testid="stBaseButton-secondary"][aria-label="删除已上传的岗位描述文件"]:hover {
-    background: rgba(200, 80, 80, 0.22) !important;
-    color: #8B3030 !important;
-    transform: scale(1.08) !important;
-}
-.upload-status {
-    padding: 5px 12px; border-radius: 999px;
-    font-size: 0.72rem; font-weight: 500;
-    display: flex; align-items: center; gap: 5px;
-    white-space: nowrap; flex-shrink: 0;
-    transition: all 0.2s;
-    max-width: 150px;
-    overflow: hidden; text-overflow: ellipsis;
-}
-.upload-status .file-name {
-    overflow: hidden; text-overflow: ellipsis;
-    max-width: 100px;
-}
-.upload-status.ready {
-    background: linear-gradient(135deg, #D4E4D1 0%, #C4DBC1 100%);
-    color: #2C5A36;
-    border: 1px solid #A8C09F;
-    box-shadow: 0 2px 6px rgba(124,169,130,0.2);
-}
-.upload-status.empty {
-    background: #F5F0E5;
-    color: #8B7A5C;
-    border: 1px solid #EDE5D8;
-}
-.status-dot {
-    width: 6px; height: 6px; border-radius: 50%;
-    display: inline-block; flex-shrink: 0;
-}
-.upload-status.ready .status-dot {
-    background: #7CA982;
-    animation: dot-pulse 2s infinite;
-}
-.upload-status.empty .status-dot { background: #C4B89A; }
-@keyframes dot-pulse {
-    0%   { box-shadow: 0 0 0 0 rgba(124,169,130, 0.55); }
-    70%  { box-shadow: 0 0 0 6px rgba(124,169,130, 0); }
-    100% { box-shadow: 0 0 0 0 rgba(124,169,130, 0); }
-}
-
-/* ===== 上传拖拽区 —— 完全自定义中文文案 ===== */
-[data-testid="stFileUploaderDropzone"] {
-    background: #FAF7F2;
-    border: 2px dashed #DDD3C0;
-    border-radius: 12px;
-    padding: 1.4rem 1rem 1rem;
-    text-align: center;
-    position: relative;
-}
-[data-testid="stFileUploaderDropzone"]:hover {
-    border-color: #7CA982;
-    background: rgba(124,169,130,0.04);
-}
-/* 隐藏 Streamlit 默认的所有提示文字 / 图标，仅保留按钮 */
-[data-testid="stFileUploaderDropzone"] > div > *:not(button) {
-    display: none !important;
-}
-/* 注入自定义中文提示 */
-[data-testid="stFileUploaderDropzone"] > div::before {
-    content: "点击或拖拽文件到此处\A文件最大 200MB，支持 PDF 和 TXT 格式";
-    white-space: pre-wrap;
-    display: block;
-    text-align: center;
-    color: #8B9A8C;
-    font-size: 0.85rem;
-    line-height: 1.7;
-    padding: 0.6rem 0 0.8rem;
-    width: 100%;
-}
-
-/* ===== Browse files 按钮 —— 替换为"上传" ===== */
-[data-testid="stFileUploaderDropzone"] button {
-    background: linear-gradient(135deg, #7CA982 0%, #8FAE8B 100%);
-    color: transparent !important;
-    border: none;
-    border-radius: 8px;
-    padding: 8px 28px;
-    font-weight: 500;
-    position: relative;
-    overflow: hidden;
-    box-shadow: 0 2px 8px rgba(124,169,130,0.3);
-}
-[data-testid="stFileUploaderDropzone"] button > * {
-    visibility: hidden;
-}
-[data-testid="stFileUploaderDropzone"] button::after {
-    content: "📤  上传";
-    color: white !important;
-    visibility: visible;
-    position: absolute;
-    inset: 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-size: 0.85rem;
-    font-weight: 500;
-    letter-spacing: 1px;
-}
-[data-testid="stFileUploaderDropzone"] button:hover {
-    transform: translateY(-1px);
-    box-shadow: 0 4px 12px rgba(124,169,130,0.4);
-}
-.upload-card-blue [data-testid="stFileUploaderDropzone"] button {
-    background: linear-gradient(135deg, #A8B8D0 0%, #B8C5DC 100%);
-    box-shadow: 0 2px 8px rgba(168,184,208,0.35);
-}
-.upload-card-blue [data-testid="stFileUploaderDropzone"] button::after {
-    content: "📤  上传";
-}
-[data-testid="stFileUploaderFileName"] {
-    color: #5C8A66; font-size: 0.85rem;
-}
-
-/* ===== 分隔文案 ===== */
-.divider-text {
-    text-align: center; color: #8B9A8C;
-    font-size: 0.85rem; margin: 1.5rem 0 0.5rem;
-}
-
-/* ===== 文本域 ===== */
-.stTextArea textarea {
-    background: #FAF7F2; border: 1.5px solid #DDD3C0;
-    border-radius: 12px; padding: 12px; font-size: 0.9rem;
-}
-.stTextArea textarea:focus {
-    border-color: #7CA982;
-    box-shadow: 0 0 0 3px rgba(124,169,130,0.15);
-}
-
-/* ===== 按钮通用 ===== */
-.stButton > button {
-    border-radius: 10px; font-weight: 500;
-    padding: 10px 24px; font-size: 0.92rem;
-    transition: all 0.2s; border: 1px solid transparent;
-}
-.stButton > button[kind="primary"] {
-    background: linear-gradient(135deg, #7CA982 0%, #8FAE8B 100%);
-    color: white !important; border: none;
-    box-shadow: 0 2px 10px rgba(124,169,130,0.35);
-}
-.stButton > button[kind="primary"]:hover {
-    transform: translateY(-1px);
-    box-shadow: 0 6px 18px rgba(124,169,130,0.45);
-}
-.stButton > button[kind="secondary"] {
-    background: #FFFFFF; color: #5C6B5D;
-    border: 1px solid #DDD3C0;
-}
-.stButton > button[kind="secondary"]:hover {
-    border-color: #7CA982; color: #5C8A66;
-}
-
-/* =================================================================== */
-/* ===================== 结果页专用样式 ============================== */
-/* =================================================================== */
-
-/* 面包屑 */
-.breadcrumb {
-    color: #5C6B5D; font-size: 0.88rem;
-    margin-bottom: 1.5rem; display: flex;
-    align-items: center; gap: 8px;
-}
-.breadcrumb .crumb-icon {
-    width: 24px; height: 24px; border-radius: 6px;
-    background: rgba(124,169,130,0.10);
-    display: inline-flex; align-items: center; justify-content: center;
-    color: #5C8A66; font-size: 12px;
-}
-.breadcrumb .sep { color: #B8B0A0; }
-.breadcrumb .current { color: #2C3E2D; font-weight: 500; }
-
-/* 文件信息行 */
-.file-info-row {
-    background: #FFFFFF; border: 1px solid #EDE5D8;
-    border-radius: 12px; padding: 1rem 1.5rem;
-    margin-bottom: 1.5rem;
-    display: flex; align-items: center; gap: 1rem;
-    box-shadow: 0 2px 8px rgba(0,0,0,0.02);
-}
-.file-card {
-    display: flex; align-items: center; gap: 12px;
-    flex: 1; min-width: 0;
-}
-.file-icon-box {
-    width: 40px; height: 40px; border-radius: 10px;
-    display: flex; align-items: center; justify-content: center;
-    font-size: 18px; flex-shrink: 0;
-}
-.file-icon-box.green { background: rgba(220,100,100,0.10); color: #C8504E; }
-.file-icon-box.blue { background: rgba(124,169,130,0.12); color: #5C8A66; }
-.file-name { font-weight: 600; color: #2C3E2D; font-size: 0.92rem; }
-.file-meta { color: #8B9A8C; font-size: 0.72rem; margin-top: 2px; }
-.swap-icon { color: #B8B0A0; font-size: 1.2rem; padding: 0 0.5rem; }
-.timestamp {
-    text-align: right; color: #8B9A8C;
-    font-size: 0.75rem; margin-left: auto;
-}
-.timestamp .ts-title { color: #5C6B5D; font-size: 0.78rem; margin-bottom: 2px; }
-.timestamp .ts-time { font-weight: 500; color: #2C3E2D; font-size: 0.88rem; }
-
-/* 分数环 */
-.score-card {
-    background: #FFFFFF; border: 1px solid #EDE5D8;
-    border-radius: 16px; padding: 2rem;
-    text-align: center;
-    box-shadow: 0 2px 12px rgba(0,0,0,0.03);
-    height: 100%;
-}
-.score-label {
-    color: #5C6B5D; font-size: 0.9rem;
-    margin-bottom: 1.5rem; font-weight: 500;
-}
-.score-ring-wrap {
-    position: relative; width: 180px; height: 180px;
-    margin: 0 auto;
-}
-.score-ring {
-    width: 100%; height: 100%; border-radius: 50%;
-    display: flex; align-items: center; justify-content: center;
-    position: relative;
-}
-.score-ring::before {
-    content: ""; position: absolute; inset: 14px;
-    background: #FFFFFF; border-radius: 50%;
-    box-shadow: inset 0 2px 8px rgba(0,0,0,0.03);
-}
-.score-value-wrap {
-    position: relative; text-align: center;
-}
-.score-value {
-    font-size: 3.2rem; font-weight: 700;
-    color: #5C8A66; line-height: 1;
-}
-.score-unit {
-    font-size: 0.75rem; color: #8B9A8C; margin-top: 4px;
-}
-.score-badge {
-    display: inline-block;
-    background: rgba(212,165,116,0.15);
-    color: #B07A3D;
-    padding: 4px 16px; border-radius: 20px;
-    font-size: 0.82rem; font-weight: 500;
-    margin-top: 1.5rem;
-}
-.score-badge.good { background: rgba(124,169,130,0.15); color: #5C8A66; }
-.score-badge.great { background: rgba(124,169,130,0.20); color: #3F7050; }
-.score-badge.poor { background: rgba(220,100,100,0.12); color: #C8504E; }
-.score-hint {
-    color: #8B9A8C; font-size: 0.78rem;
-    margin-top: 0.8rem; line-height: 1.5;
-}
-
-/* 关键词差距卡 */
-.keyword-card {
-    background: #FFFFFF; border: 1px solid #EDE5D8;
-    border-radius: 16px; padding: 1.6rem;
-    box-shadow: 0 2px 12px rgba(0,0,0,0.03);
-    height: 100%;
-}
-.keyword-title {
-    font-size: 1rem; font-weight: 600;
-    color: #2C3E2D;
-    display: flex; align-items: center; gap: 8px;
-}
-.keyword-subtitle {
-    font-size: 0.75rem; color: #8B9A8C;
-    margin: 4px 0 1rem;
-}
-.keyword-tags {
-    display: flex; flex-wrap: wrap; gap: 0.5rem;
-    margin-bottom: 1.5rem; min-height: 60px;
-}
-.kw {
-    padding: 4px 12px; border-radius: 14px;
-    font-size: 0.78rem; font-weight: 500;
-}
-.kw.red {
-    background: rgba(220,100,100,0.10); color: #C8504E;
-}
-.kw.green {
-    background: rgba(124,169,130,0.12); color: #5C8A66;
-}
-.kw.gray {
-    background: #F0EAE0; color: #8B9A8C;
-}
-.keyword-stats {
-    display: flex; justify-content: space-around;
-    padding-top: 1rem;
-    border-top: 1px solid #EDE5D8;
-}
-.kw-stat { text-align: center; }
-.kw-stat-value {
-    font-size: 1.4rem; font-weight: 700;
-    color: #5C8A66; line-height: 1;
-}
-.kw-stat-value.red { color: #C8504E; }
-.kw-stat-label {
-    font-size: 0.7rem; color: #8B9A8C;
-    margin-top: 4px;
-}
-
-/* 优化建议区 */
-.suggestions-section {
-    background: #FFFFFF; border: 1px solid #EDE5D8;
-    border-radius: 16px; padding: 1.5rem 1.8rem;
-    margin-top: 1.5rem;
-    box-shadow: 0 2px 12px rgba(0,0,0,0.03);
-}
-.section-header {
-    display: flex; justify-content: space-between;
-    align-items: flex-start; margin-bottom: 1.2rem;
-    padding-bottom: 1rem;
-    border-bottom: 1px solid #EDE5D8;
-    flex-wrap: wrap; gap: 0.8rem;
-}
-.section-title {
-    font-size: 1.05rem; font-weight: 600;
-    color: #2C3E2D;
-    display: flex; align-items: center; gap: 8px;
-}
-.section-subtitle {
-    font-size: 0.75rem; color: #8B9A8C;
-    margin-top: 4px;
-}
-/* 建议卡片 */
-.suggestion-card {
-    border-radius: 12px; padding: 1rem 1.2rem;
-    margin-bottom: 0.8rem; border: 1px solid;
-}
-.suggestion-card.high-priority {
-    background: rgba(212,165,116,0.05);
-    border-color: rgba(212,165,116,0.30);
-}
-.suggestion-card.medium-priority {
-    background: rgba(124,169,130,0.04);
-    border-color: rgba(124,169,130,0.25);
-}
-.suggestion-card.low-priority {
-    background: rgba(168,184,208,0.05);
-    border-color: rgba(168,184,208,0.25);
-}
-.suggestion-header {
-    display: flex; align-items: center;
-    gap: 10px; margin-bottom: 0.5rem;
-}
-.priority-badge {
-    padding: 2px 10px; border-radius: 12px;
-    font-size: 0.7rem; font-weight: 500;
-    white-space: nowrap; flex-shrink: 0;
-}
-.priority-badge.high {
-    background: rgba(212,165,116,0.20);
-    color: #B07A3D;
-}
-.priority-badge.medium {
-    background: rgba(124,169,130,0.15);
-    color: #5C8A66;
-}
-.priority-badge.low {
-    background: rgba(168,184,208,0.20);
-    color: #6B85A8;
-}
-.suggestion-title {
-    font-size: 0.92rem; font-weight: 600;
-    color: #2C3E2D; flex: 1;
-}
-.suggestion-arrow {
-    color: #B8B0A0; font-size: 1.1rem;
-}
-.suggestion-desc {
-    font-size: 0.82rem; color: #5C6B5D;
-    line-height: 1.6; margin-bottom: 0.5rem;
-}
-.suggestion-tags {
-    display: flex; flex-wrap: wrap; gap: 0.4rem;
-}
-.tag {
-    padding: 2px 10px;
-    background: rgba(124,169,130,0.10);
-    color: #5C8A66;
-    border-radius: 10px;
-    font-size: 0.72rem; font-weight: 500;
-}
-
-/* 底部固定操作栏 */
-.bottom-action-bar {
-    position: fixed; bottom: 0; left: 280px; right: 0;
-    background: rgba(255,255,255,0.96);
-    backdrop-filter: blur(8px);
-    border-top: 1px solid #EDE5D8;
-    padding: 1rem 4rem;
-    display: flex; justify-content: center; gap: 1rem;
-    z-index: 100;
-    box-shadow: 0 -2px 12px rgba(0,0,0,0.04);
-}
-
-/* ===== 通用页面头 ===== */
-.page-header {
-    display: flex; align-items: center; gap: 16px;
-    padding: 1.4rem 1.6rem; margin-bottom: 1.2rem;
-    background: #FFFFFF; border-radius: 16px;
-    border: 1px solid #EDE5D8;
-    box-shadow: 0 2px 12px rgba(0,0,0,0.03);
-}
-.page-icon {
-    width: 52px; height: 52px; border-radius: 14px;
-    display: flex; align-items: center; justify-content: center;
-    font-size: 1.6rem;
-}
-.page-icon.green {
-    background: linear-gradient(135deg, #E8F0E5 0%, #D4E4D1 100%);
-    box-shadow: 0 4px 10px rgba(124,169,130,0.20);
-}
-.page-icon.purple {
-    background: linear-gradient(135deg, #ECE6F0 0%, #D8CFE0 100%);
-    box-shadow: 0 4px 10px rgba(155,135,180,0.20);
-}
-.page-title { font-size: 1.4rem; font-weight: 700; color: #2C3E2D; }
-.page-subtitle { font-size: 0.85rem; color: #8B9A8C; margin-top: 2px; }
-
-/* ===== 统计卡 ===== */
-.stat-card {
-    background: #FFFFFF; border: 1px solid #EDE5D8;
-    border-radius: 14px; padding: 1.1rem 1.2rem;
-    box-shadow: 0 2px 8px rgba(0,0,0,0.02);
-}
-.stat-label { font-size: 0.78rem; color: #8B9A8C; font-weight: 500; }
-.stat-value {
-    font-size: 1.8rem; font-weight: 700; color: #2C3E2D;
-    margin: 4px 0 2px; line-height: 1;
-}
-.stat-unit { font-size: 0.95rem; color: #8B9A8C; font-weight: 500; margin-left: 2px; }
-.stat-foot { font-size: 0.72rem; color: #8B9A8C; }
-
-/* ===== 空状态 ===== */
-.empty-state {
-    text-align: center; padding: 3rem 1rem;
-    background: #FFFFFF; border-radius: 14px;
-    border: 1px dashed #DDD3C0;
-}
-
-/* ===== 历史记录卡 ===== */
-.history-card {
-    display: flex; align-items: center; gap: 18px;
-    background: #FFFFFF; border: 1px solid #EDE5D8;
-    border-radius: 14px; padding: 1rem 1.2rem;
-    margin-bottom: 10px;
-    box-shadow: 0 2px 8px rgba(0,0,0,0.02);
-    transition: all 0.2s;
-}
-.history-card:hover {
-    transform: translateY(-1px);
-    box-shadow: 0 4px 14px rgba(0,0,0,0.05);
-    border-color: #C8DBC6;
-}
-.history-left {
-    display: flex; flex-direction: column; align-items: center;
-    min-width: 70px; padding-right: 14px;
-    border-right: 1px solid #EDE5D8;
-}
-.history-score-big {
-    font-size: 1.8rem; font-weight: 700; line-height: 1;
-}
-.history-score-big.high   { color: #4F8A5C; }
-.history-score-big.medium { color: #C49B4F; }
-.history-score-big.low    { color: #B56B6B; }
-.history-score-label { font-size: 0.7rem; color: #8B9A8C; margin-top: 2px; }
-.history-mid { flex: 1; min-width: 0; }
-.history-title {
-    font-size: 0.95rem; font-weight: 600; color: #2C3E2D;
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-.history-meta { display: flex; gap: 6px; margin: 4px 0 6px; flex-wrap: wrap; }
-.meta-tag {
-    background: #F2EEE3; color: #5C6B5D;
-    padding: 2px 8px; border-radius: 4px; font-size: 0.72rem;
-}
-.history-summary {
-    color: #5C6B5D; font-size: 0.82rem; line-height: 1.5;
-    display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical;
-    overflow: hidden;
-}
-.history-right { color: #B8C0B8; font-size: 0.78rem; }
-
-/* ===== 模型设置 ===== */
-.settings-section-title {
-    font-size: 0.95rem; font-weight: 600; color: #2C3E2D;
-    margin: 0.5rem 0 0.6rem;
-    padding-left: 10px; border-left: 3px solid #7CA982;
-}
-.setting-row {
-    display: flex; justify-content: space-between; align-items: center;
-    background: #FFFFFF; border: 1px solid #EDE5D8;
-    border-radius: 10px; padding: 10px 14px; margin-bottom: 6px;
-}
-.setting-key { font-size: 0.85rem; color: #5C6B5D; }
-.setting-val { font-size: 0.9rem; color: #2C3E2D; font-weight: 600; }
-.setting-val.mono {
-    font-family: ui-monospace, "Cascadia Code", "Source Code Pro", monospace;
-    font-size: 0.85rem;
-}
-.model-chip {
-    background: linear-gradient(135deg, #E8F0E5 0%, #D4E4D1 100%);
-    border: 1px solid #B8D2B5; color: #3E6B47;
-    padding: 6px 12px; border-radius: 999px;
-    font-size: 0.78rem; font-weight: 500;
-    display: inline-block; margin: 3px 4px 3px 0;
-    font-family: ui-monospace, monospace;
-}
-/* 模型预设芯片按钮 —— 紧凑、单行 */
-[data-testid="stMain"] button[kind="secondary"]:has(span:only-child) {
-    font-family: ui-monospace, monospace !important;
-    font-size: 0.75rem !important;
-    padding: 0.3rem 0.5rem !important;
-}
-.about-card {
-    background: #FFFFFF; border: 1px solid #EDE5D8;
-    border-radius: 12px; padding: 1rem 1.2rem;
-}
-.about-row {
-    font-size: 0.85rem; color: #5C6B5D;
-    padding: 6px 0; border-bottom: 1px dashed #EDE5D8;
-}
-.about-row:last-child { border-bottom: none; }
-.about-row b { color: #2C3E2D; margin-right: 8px; }
-
-/* ===== 侧边栏导航按钮（覆盖 Streamlit 默认） ===== */
-[data-testid="stSidebar"] .stButton > button {
-    background: transparent;
-    color: #5C6B5D;
-    border: 1px solid transparent;
-    border-radius: 10px;
-    padding: 10px 14px;
-    font-size: 0.9rem;
-    font-weight: 500;
-    justify-content: flex-start;
-    text-align: left;
-    transition: all 0.15s;
-    box-shadow: none;
-}
-[data-testid="stSidebar"] .stButton > button:hover {
-    background: rgba(124,169,130,0.08);
-    color: #3E6B47;
-    border-color: rgba(124,169,130,0.20);
-    transform: none;
-}
-[data-testid="stSidebar"] .stButton > button[kind="secondary"] {
-    background: linear-gradient(135deg, rgba(124,169,130,0.15) 0%, rgba(143,174,139,0.10) 100%);
-    color: #3E6B47;
-    border-color: #B8D2B5;
-    font-weight: 600;
-}
-</style>
-"""
-st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
+inject_css()
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-def parse_uploaded_file(uploaded_file) -> dict:
-    """解析上传文件，返回文本 + 元数据"""
-    file_bytes = uploaded_file.read()
-    file_size = len(file_bytes)
-    # 判断是否为 PDF：优先用 type 属性，否则根据文件名后缀判断
-    is_pdf = False
-    if hasattr(uploaded_file, "type"):
-        is_pdf = uploaded_file.type == "application/pdf"
-    else:
-        name = getattr(uploaded_file, "name", "")
-        is_pdf = name.lower().endswith(".pdf")
-    if is_pdf:
-        with fitz.open(stream=file_bytes, filetype="pdf") as doc:
-            text = "\n".join(page.get_text() for page in doc)
-            page_count = len(doc)
-    else:
-        text = file_bytes.decode("utf-8")
-        page_count = None
-    return {
-        "text": text,
-        "page_count": page_count,
-        "file_size": file_size,
-        "filename": uploaded_file.name,
-    }
-
-
-def format_size(size_bytes: int) -> str:
-    if size_bytes < 1024:
-        return f"{size_bytes} B"
-    elif size_bytes < 1024 * 1024:
-        return f"{size_bytes / 1024:.1f} KB"
-    else:
-        return f"{size_bytes / (1024 * 1024):.1f} MB"
-
-
-def extract_title(text: str, max_len: int = 32) -> str:
-    """从建议文本中截取标题（第一个标点前）"""
-    for sep in ["。", ".", "，", ",", "；", ";"]:
-        idx = text.find(sep)
-        if 0 < idx <= max_len + 3:
-            return text[:idx]
-    return text[:max_len] + ("..." if len(text) > max_len else "")
-
-
-def extract_tags(text: str, keywords: list[str], limit: int = 4) -> list[str]:
-    """从建议文本中提取关联的关键词作为 tag"""
-    tags, seen = [], set()
-    for kw in keywords:
-        if kw and kw in text and kw not in seen:
-            tags.append(kw)
-            seen.add(kw)
-            if len(tags) >= limit:
-                break
-    return tags
-
-
-def score_badge_info(score: int) -> tuple[str, str]:
-    """根据分数返回 (评级文字, badge 颜色类名)"""
-    if score >= 90:
-        return "极佳 · 强烈推荐投递", "great"
-    elif score >= 75:
-        return "良好 · 有提升空间", "good"
-    elif score >= 60:
-        return "中等 · 需要优化", ""
-    else:
-        return "较低 · 建议重写", "poor"
-
-
-def classify_priority(idx: int, total: int) -> str:
-    """根据位置分配优先级"""
-    if idx < min(2, total):
-        return "high"
-    elif idx < min(4, total):
-        return "medium"
-    else:
-        return "low"
-
-
-def coverage_rate(matched: list[str], missing: list[str]) -> float:
-    total = len(matched) + len(missing)
-    return (len(matched) / total * 100) if total > 0 else 0.0
-
 
 def _render_clear_history_dialog(flag_key: str, cancel_key: str, confirm_key: str, count: int | None = None) -> None:
     """渲染"确认清空历史"弹窗（历史页 / 设置页共用）。"""
@@ -935,104 +90,6 @@ def _render_clear_history_dialog(flag_key: str, cancel_key: str, confirm_key: st
     _dialog()
 
 
-def _register_cn_font() -> str:
-    """注册中文 PDF 字体（STSong-Light），失败时回退 Helvetica。"""
-    from reportlab.pdfbase import pdfmetrics
-    from reportlab.pdfbase.cidfonts import UnicodeCIDFont
-    try:
-        pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
-        return "STSong-Light"
-    except Exception:
-        return "Helvetica"
-
-
-def _new_pdf_doc(title: str):
-    """创建 A4 PDF 文档，返回 (buffer, doc, 中文字体名)。"""
-    from reportlab.lib.pagesizes import A4
-    from reportlab.lib.units import mm
-    from reportlab.platypus import SimpleDocTemplate
-    from io import BytesIO
-    cn_font = _register_cn_font()
-    buf = BytesIO()
-    doc = SimpleDocTemplate(
-        buf, pagesize=A4,
-        leftMargin=20 * mm, rightMargin=20 * mm,
-        topMargin=18 * mm, bottomMargin=18 * mm,
-        title=title,
-    )
-    return buf, doc, cn_font
-
-
-def _make_pdf_styles(cn_font: str) -> dict:
-    """创建 reportlab 排版样式字典（含中文字体），PDF 生成共用。"""
-    from reportlab.lib import colors
-    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-    styles = getSampleStyleSheet()
-    tc = colors.HexColor("#3D5A80")
-    return {
-        "name": ParagraphStyle("Name", parent=styles["Heading1"],
-            fontName=cn_font, fontSize=22, leading=26,
-            textColor=colors.HexColor("#2C3E2D"), spaceAfter=4),
-        "title": ParagraphStyle("Title", parent=styles["Normal"],
-            fontName=cn_font, fontSize=13, leading=16,
-            textColor=tc, spaceAfter=8),
-        "contact": ParagraphStyle("Contact", parent=styles["Normal"],
-            fontName=cn_font, fontSize=10, leading=14,
-            textColor=colors.HexColor("#555555"), spaceAfter=10),
-        "section": ParagraphStyle("Section", parent=styles["Heading2"],
-            fontName=cn_font, fontSize=15, leading=18,
-            textColor=colors.HexColor("#2C3E2D"),
-            spaceBefore=12, spaceAfter=8),
-        "item_title": ParagraphStyle("ItemTitle", parent=styles["Normal"],
-            fontName=cn_font, fontSize=11.5, leading=15,
-            textColor=colors.HexColor("#2C3E2D")),
-        "item_meta": ParagraphStyle("ItemMeta", parent=styles["Normal"],
-            fontName=cn_font, fontSize=9.5, leading=12,
-            textColor=colors.HexColor("#888888")),
-        "body": ParagraphStyle("Body", parent=styles["Normal"],
-            fontName=cn_font, fontSize=10.5, leading=16,
-            textColor=colors.HexColor("#333333"), leftIndent=12),
-    }
-
-
-def _append_pdf_header(story, b, name_style, title_style, contact_style, title_fallback: str = "求职意向") -> None:
-    """写入 PDF 头部：头像（可选）+ 姓名 + 求职意向 + 联系方式 + 分隔线。"""
-    from base64 import b64decode
-    from io import BytesIO
-    from reportlab.lib import colors
-    from reportlab.lib.units import mm
-    from reportlab.platypus import Image, Table, TableStyle, Paragraph, HRFlowable
-
-    if b.get("avatar"):
-        try:
-            img_buf = BytesIO(b64decode(b["avatar"]))
-            img = Image(img_buf, width=22 * mm, height=27 * mm)
-            header_data = [[img, [
-                Paragraph(b.get("name") or "姓名", name_style),
-                Paragraph(b.get("title") or title_fallback, title_style),
-                Paragraph(_build_contact_line_pdf(b), contact_style),
-            ]]]
-            header_tbl = Table(header_data, colWidths=[28 * mm, None])
-            header_tbl.setStyle(TableStyle([
-                ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                ("LEFTPADDING", (0, 0), (-1, -1), 0),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 0),
-                ("TOPPADDING", (0, 0), (-1, -1), 0),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
-            ]))
-            story.append(header_tbl)
-        except Exception:
-            story.append(Paragraph(b.get("name") or "姓名", name_style))
-            story.append(Paragraph(b.get("title") or title_fallback, title_style))
-            story.append(Paragraph(_build_contact_line_pdf(b), contact_style))
-    else:
-        story.append(Paragraph(b.get("name") or "姓名", name_style))
-        story.append(Paragraph(b.get("title") or title_fallback, title_style))
-        story.append(Paragraph(_build_contact_line_pdf(b), contact_style))
-
-    story.append(HRFlowable(width="100%", thickness=0.5,
-                            color=colors.HexColor("#E5DFD3"),
-                            spaceBefore=4, spaceAfter=4))
 
 
 # ---------------------------------------------------------------------------
@@ -1359,7 +416,8 @@ def render_result_page():
     key_strengths = result_dict.get("key_strengths", [])
 
     score_label, badge_class = score_badge_info(fit_score)
-    cov = coverage_rate(matched, missing)
+    total = len(matched) + len(missing)
+    cov = (len(matched) / total * 100) if total > 0 else 0.0
     ring_deg = int(fit_score * 3.6)
 
     # ---------- 面包屑 + 顶部操作 ----------
@@ -1520,7 +578,7 @@ def render_result_page():
     # 过滤建议
     enriched = []
     for i, rec in enumerate(recommendations):
-        priority = classify_priority(i, total_recs)
+        priority = "high" if i < min(2, total_recs) else ("medium" if i < min(4, total_recs) else "low")
         enriched.append({
             "priority": priority,
             "text": rec,
@@ -2617,7 +1675,15 @@ def render_history_page():
     # ----- 筛选条 -----
     fc1, fc2, fc3 = st.columns([2, 1.5, 1.5])
     with fc1:
-        keyword = st.text_input("🔍 搜索", placeholder="按文件名 / JD 标题搜索...", label_visibility="collapsed")
+        use_semantic = st.checkbox("🧠 语义搜索", value=False, help="用自然语言搜索历史记录，如「之前分析的 AI 岗位」")
+        if use_semantic:
+            keyword = st.text_input(
+                "🔍 语义搜索",
+                placeholder="用自然语言描述，如「之前分析的 AI 后端简历」「Java 开发」...",
+                label_visibility="collapsed",
+            )
+        else:
+            keyword = st.text_input("🔍 搜索", placeholder="按文件名 / JD 标题搜索...", label_visibility="collapsed")
     with fc2:
         score_filter = st.selectbox(
             "匹配度",
@@ -2627,34 +1693,76 @@ def render_history_page():
     with fc3:
         sort_by = st.selectbox("排序", ["最新优先", "最旧优先", "分数高 → 低", "分数低 → 高"], label_visibility="collapsed")
 
-    # ----- 列表 -----
+    # ----- 查询 -----
     db = SessionLocal()
     try:
-        q = db.query(ResumeAnalysis)
-        if keyword.strip():
-            like = f"%{keyword.strip()}%"
-            q = q.filter(
-                (ResumeAnalysis.resume_filename.like(like)) |
-                (ResumeAnalysis.job_filename.like(like)) |
-                (ResumeAnalysis.summary.like(like))
-            )
-        if score_filter == "高 (≥80)":
-            q = q.filter(ResumeAnalysis.fit_score >= 80)
-        elif score_filter == "中 (60-79)":
-            q = q.filter(ResumeAnalysis.fit_score.between(60, 79))
-        elif score_filter == "低 (<60)":
-            q = q.filter(ResumeAnalysis.fit_score < 60)
+        # 语义搜索模式：先查全量记录构建索引，再用 rag 检索
+        if use_semantic and keyword.strip():
+            all_records = db.query(ResumeAnalysis).order_by(ResumeAnalysis.id.desc()).all()
+            total = len(all_records)
 
-        if "最旧" in sort_by:
-            q = q.order_by(ResumeAnalysis.id.asc())
-        elif "分数高" in sort_by:
-            q = q.order_by(ResumeAnalysis.fit_score.desc())
-        elif "分数低" in sort_by:
-            q = q.order_by(ResumeAnalysis.fit_score.asc())
+            if rag.needs_rebuild(total):
+                with st.spinner("正在构建语义索引..."):
+                    record_dicts = [
+                        {
+                            "id": r.id,
+                            "resume_text": r.resume_text or "",
+                            "job_text": r.job_text or "",
+                            "resume_filename": r.resume_filename or "",
+                            "job_filename": r.job_filename or "",
+                            "fit_score": r.fit_score or 0,
+                        }
+                        for r in all_records
+                    ]
+                    rag.build_index(record_dicts)
+
+            if rag.is_ready():
+                search_results = rag.search(keyword.strip(), k=min(50, total))
+                # 按 score_filter 过滤
+                matched_ids = {r["id"] for r in search_results}
+                if matched_ids:
+                    q = db.query(ResumeAnalysis).filter(ResumeAnalysis.id.in_(matched_ids))
+                    if score_filter == "高 (≥80)":
+                        q = q.filter(ResumeAnalysis.fit_score >= 80)
+                    elif score_filter == "中 (60-79)":
+                        q = q.filter(ResumeAnalysis.fit_score.between(60, 79))
+                    elif score_filter == "低 (<60)":
+                        q = q.filter(ResumeAnalysis.fit_score < 60)
+                    records = q.all()
+                    # 按语义搜索相似度排序
+                    id_order = {r["id"]: i for i, r in enumerate(search_results)}
+                    records.sort(key=lambda r: id_order.get(r.id, 999))
+                else:
+                    records = []
+            else:
+                records = []
         else:
-            q = q.order_by(ResumeAnalysis.id.desc())
+            # 传统 SQL 搜索模式
+            q = db.query(ResumeAnalysis)
+            if keyword.strip():
+                like = f"%{keyword.strip()}%"
+                q = q.filter(
+                    (ResumeAnalysis.resume_filename.like(like)) |
+                    (ResumeAnalysis.job_filename.like(like)) |
+                    (ResumeAnalysis.summary.like(like))
+                )
+            if score_filter == "高 (≥80)":
+                q = q.filter(ResumeAnalysis.fit_score >= 80)
+            elif score_filter == "中 (60-79)":
+                q = q.filter(ResumeAnalysis.fit_score.between(60, 79))
+            elif score_filter == "低 (<60)":
+                q = q.filter(ResumeAnalysis.fit_score < 60)
 
-        records = q.limit(50).all()
+            if "最旧" in sort_by:
+                q = q.order_by(ResumeAnalysis.id.asc())
+            elif "分数高" in sort_by:
+                q = q.order_by(ResumeAnalysis.fit_score.desc())
+            elif "分数低" in sort_by:
+                q = q.order_by(ResumeAnalysis.fit_score.asc())
+            else:
+                q = q.order_by(ResumeAnalysis.id.desc())
+
+            records = q.limit(50).all()
     finally:
         db.close()
 

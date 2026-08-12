@@ -76,33 +76,24 @@ def create_llm_from_config(config: dict) -> BaseChatModel:
 
 
 def _default_model_for(provider: str) -> str:
-    return {
-        "openai":    settings.openai_model,
-        "deepseek":  settings.deepseek_model,
-        "qwen":      settings.qwen_model,
-        "anthropic": settings.anthropic_model,
-        "custom":    settings.custom_model or "gpt-3.5-turbo",
-    }.get(provider, "gpt-3.5-turbo")
+    return _PROVIDER_DEFAULTS.get(provider, {}).get("model", "gpt-3.5-turbo")
 
 
 def _default_base_url_for(provider: str) -> str:
-    return {
-        "openai":    settings.openai_base_url,
-        "deepseek":  "https://api.deepseek.com",
-        "qwen":      "https://dashscope.aliyuncs.com/compatible-mode",
-        "anthropic": "https://api.anthropic.com",
-        "custom":    settings.custom_base_url,
-    }.get(provider, "")
+    return _PROVIDER_DEFAULTS.get(provider, {}).get("base_url", "")
 
 
 def _default_api_key_for(provider: str) -> str:
-    return {
-        "openai":    settings.openai_api_key,
-        "deepseek":  settings.deepseek_api_key,
-        "qwen":      settings.qwen_api_key,
-        "anthropic": settings.anthropic_api_key,
-        "custom":    settings.custom_api_key,
-    }.get(provider, "")
+    return _PROVIDER_DEFAULTS.get(provider, {}).get("api_key", "")
+
+
+_PROVIDER_DEFAULTS = {
+    "openai":    {"model": settings.openai_model,    "base_url": settings.openai_base_url,    "api_key": settings.openai_api_key},
+    "deepseek":  {"model": settings.deepseek_model,  "base_url": "https://api.deepseek.com", "api_key": settings.deepseek_api_key},
+    "qwen":      {"model": settings.qwen_model,      "base_url": "https://dashscope.aliyuncs.com/compatible-mode", "api_key": settings.qwen_api_key},
+    "anthropic": {"model": settings.anthropic_model, "base_url": "https://api.anthropic.com", "api_key": settings.anthropic_api_key},
+    "custom":    {"model": settings.custom_model or "gpt-3.5-turbo", "base_url": settings.custom_base_url, "api_key": settings.custom_api_key},
+}
 
 
 # ---------------------------------------------------------------------------
@@ -307,55 +298,6 @@ def create_match_chain(llm_config: dict | None = None, industry_context: str = "
     return chain
 
 
-def analyze_resume(
-    resume_text: str,
-    job_text: str,
-    llm_config: dict | None = None,
-) -> MatchAnalysis:
-    """
-    执行简历匹配分析，返回结构化结果。
-
-    自动检测 JD 所属行业，注入行业分析侧重说明，提升分析精准度。
-
-    Args:
-        resume_text: 简历全文
-        job_text: 职位描述全文
-        llm_config: 可选 LLM 配置 dict，覆盖默认
-
-    Returns:
-        MatchAnalysis: 包含 industry、fit_score、key_strengths、recommendations、summary
-
-    Raises:
-        Exception: LLM 调用失败或输出解析失败时抛出
-    """
-    # 行业检测
-    industry = detect_industry(job_text)
-    industry_ctx = INDUSTRY_CONTEXT.get(industry, "")
-
-    chain = create_match_chain(llm_config=llm_config, industry_context=industry_ctx)
-    cfg = llm_config or {}
-    provider = _resolve_provider(cfg)
-    used_model = cfg.get("model") or _default_model_for(provider)
-    logger.info(
-        "开始简历匹配分析，行业: %s, provider: %s, model: %s，温度: %s，简历长度: %d, JD 长度: %d",
-        industry, provider, used_model, cfg.get("temperature", 0.3),
-        len(resume_text), len(job_text),
-    )
-
-    try:
-        result = chain.invoke({
-            "resume_text": resume_text,
-            "job_text": job_text,
-        })
-        # 将检测到的行业写入结果（LLM 可能也返回了行业，以程序检测为准）
-        result.industry = industry
-        logger.info("分析完成，行业: %s, 匹配度: %d%%", industry, result.fit_score)
-        return result
-    except Exception:
-        logger.exception("简历分析失败")
-        raise
-
-
 # ---------------------------------------------------------------------------
 # 简历优化 Prompt 和链
 # ---------------------------------------------------------------------------
@@ -396,13 +338,47 @@ def create_optimize_chain(llm_config: dict | None = None, industry_context: str 
         ("system", OPTIMIZE_SYSTEM_TEMPLATE),
         ("human", OPTIMIZE_HUMAN_TEMPLATE),
     ])
-    # 预填充 format_instructions 和 industry_context，避免 invoke 时缺少变量
     prompt = prompt.partial(
         format_instructions=parser.get_format_instructions(),
         industry_context=industry_context,
     )
-
     return prompt | llm | parser
+
+
+def _run_chain(
+    job_text: str, resume_text: str, llm_config: dict | None,
+    chain_builder, result_label: str, set_industry: bool,
+):
+    """行业检测 → 构建链 → 调用 LLM → 返回结果。analyze / optimize 共用。"""
+    industry = detect_industry(job_text)
+    industry_ctx = INDUSTRY_CONTEXT.get(industry, "")
+    chain = chain_builder(llm_config=llm_config, industry_context=industry_ctx)
+    cfg = llm_config or {}
+    provider = _resolve_provider(cfg)
+    model = cfg.get("model") or _default_model_for(provider)
+    logger.info(
+        "开始%s，行业: %s, provider: %s, model: %s，温度: %s，简历: %d 字, JD: %d 字",
+        result_label, industry, provider, model,
+        cfg.get("temperature", 0.3), len(resume_text), len(job_text),
+    )
+    try:
+        result = chain.invoke({"resume_text": resume_text, "job_text": job_text})
+        if set_industry:
+            result.industry = industry
+        logger.info("%s完成，行业: %s", result_label, industry)
+        return result
+    except Exception:
+        logger.exception("%s失败", result_label)
+        raise
+
+
+def analyze_resume(
+    resume_text: str,
+    job_text: str,
+    llm_config: dict | None = None,
+) -> MatchAnalysis:
+    """执行简历匹配分析，返回 MatchAnalysis。"""
+    return _run_chain(job_text, resume_text, llm_config, create_match_chain, "简历匹配分析", True)
 
 
 def optimize_resume(
@@ -410,38 +386,5 @@ def optimize_resume(
     job_text: str,
     llm_config: dict | None = None,
 ) -> ResumeOptimization:
-    """
-    执行简历优化，返回优化后的简历和改动清单。
-
-    自动检测 JD 所属行业，注入行业优化侧重说明，提升优化针对性。
-
-    Args:
-        resume_text: 简历全文
-        job_text: 职位描述全文（作为优化参考）
-        llm_config: 可选 LLM 配置 dict
-
-    Returns:
-        ResumeOptimization: 包含 optimized_resume、changes_summary、highlights
-    """
-    industry = detect_industry(job_text)
-    industry_ctx = INDUSTRY_CONTEXT.get(industry, "")
-
-    chain = create_optimize_chain(llm_config=llm_config, industry_context=industry_ctx)
-    cfg = llm_config or {}
-    provider = _resolve_provider(cfg)
-    used_model = cfg.get("model") or _default_model_for(provider)
-    logger.info(
-        "开始简历优化，行业: %s, provider: %s, model: %s，简历长度: %d, JD 长度: %d",
-        industry, provider, used_model, len(resume_text), len(job_text),
-    )
-
-    try:
-        result = chain.invoke({
-            "resume_text": resume_text,
-            "job_text": job_text,
-        })
-        logger.info("简历优化完成，改动条目数: %d", len(result.changes_summary))
-        return result
-    except Exception:
-        logger.exception("简历优化失败")
-        raise
+    """执行简历优化，返回 ResumeOptimization。"""
+    return _run_chain(job_text, resume_text, llm_config, create_optimize_chain, "简历优化", False)

@@ -3,6 +3,9 @@ pymupdf
 langchain
 langchain-openai
 langchain-anthropic
+langchain-community
+sentence-transformers
+faiss-cpu
 pydantic-settings
 sqlalchemy
 pytest
